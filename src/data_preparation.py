@@ -1,372 +1,222 @@
-﻿
-import os
-import shutil
+﻿"""
+Nạp dữ liệu 3 lớp đã cắt mặt (do src/build_mfn_dataset.py tạo) bằng tf.data.
+
+- Train: lấy mẫu cân bằng 3 lớp từ toàn bộ ảnh (repeat vô hạn), trong mỗi lớp
+  có trọng số theo nguồn ảnh để ảnh thật và các kiểu đeo sai hiếm không bị lấn át.
+  Augmentation mạnh để giảm khoảng cách giữa ảnh FFHQ và ảnh webcam.
+- Val/Test: toàn bộ ảnh, không augmentation, kèm sample weight cân bằng lớp
+  (val_accuracy khi đó chính là balanced accuracy).
+
+Chuẩn bị dữ liệu: python src/build_mfn_dataset.py
+"""
+from __future__ import annotations
+
+import csv
+import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, defaultdict
 from pathlib import Path
 
-import cv2
 import numpy as np
-from sklearn.model_selection import train_test_split
-from tensorflow.keras.preprocessing.image import ImageDataGenerator
-from tensorflow.keras.utils import to_categorical
+import tensorflow as tf
 
-# Add project root for importing config.py
 ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.append(str(ROOT_DIR))
+sys.path.insert(0, str(ROOT_DIR))
 
-import config
-from config import CFG, DATA_PROC
-from src.vision_utils import (
-    configure_output_encoding,
-    crop_face,
-    detect_faces,
-    load_face_detector,
-)
+from config import CFG, DATA_PROC  # noqa: E402
 
+MANIFEST_NAME = "manifest.csv"
 
-configure_output_encoding()
-
-
-def _annotate_numpy_generator(gen, labels: np.ndarray):
-    """
-    Add metadata so numpy generators behave similarly to directory generators.
-    """
-    labels = np.asarray(labels, dtype=np.int32).reshape(-1)
-    gen.samples = int(labels.shape[0])
-    gen.classes = labels
-    gen.class_indices = {name: idx for idx, name in enumerate(CFG.CLASSES)}
-    return gen
+# Tỉ trọng nguồn ảnh bên trong mỗi lớp khi lấy mẫu train.
+SOURCE_SHARE = {
+    "correct_mask": {"cmfd": 0.6, "real_mask": 0.4},
+    "incorrect_mask": {"imfd_mouth_chin": 0.65, "imfd_nose_mouth": 0.35},
+    "without_mask": {"real_nomask": 0.5, "imfd_chin": 0.5},
+}
 
 
-def _load_npy_split(processed_dir: Path, split: str):
-    x_path = processed_dir / f"X_{split}.npy"
-    y_path = processed_dir / f"y_{split}.npy"
-
-    if not x_path.exists() or not y_path.exists():
+def read_manifest(processed_dir: Path = DATA_PROC) -> list[dict]:
+    processed_dir = Path(processed_dir)
+    manifest = processed_dir / MANIFEST_NAME
+    if not manifest.exists():
         raise FileNotFoundError(
-            f"Missing .npy files for split '{split}' in {processed_dir}"
+            f"Không thấy {manifest}. Hãy chạy: python src/build_mfn_dataset.py"
         )
-
-    # Use mmap_mode to reduce peak memory pressure.
-    X = np.load(x_path, mmap_mode="r")
-    y = np.load(y_path)
-
-    if len(X) == 0 or len(y) == 0:
-        raise ValueError(f"Split '{split}' is empty.")
-    if len(X) != len(y):
-        raise ValueError(
-            f"Split '{split}' mismatch: images={len(X)} labels={len(y)}"
-        )
-
-    y = y.astype(np.int32, copy=False).reshape(-1)
-    if np.min(y) < 0 or np.max(y) >= len(CFG.CLASSES):
-        raise ValueError(
-            f"Split '{split}' labels out of range [0, {len(CFG.CLASSES) - 1}]"
-        )
-
-    return X, y
+    rows = []
+    with manifest.open(encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row["status"] != "ok":
+                continue
+            row["abs_path"] = str(processed_dir / row["path"])
+            row["label"] = CFG.CLASSES.index(row["class"])
+            rows.append(row)
+    return rows
 
 
-def _flow_from_numpy(aug, X, y, shuffle: bool):
-    y_categorical = to_categorical(y, num_classes=len(CFG.CLASSES))
-    gen = aug.flow(
-        X,
-        y_categorical,
-        batch_size=CFG.BATCH_SIZE,
-        shuffle=shuffle,
-        seed=CFG.RANDOM_SEED,
-    )
-    return _annotate_numpy_generator(gen, y)
-
-
-def create_generators(processed_dir: Path = DATA_PROC):
+def load_packed_bytes(rows: list[dict], split: str, processed_dir: Path = DATA_PROC) -> list[bytes]:
     """
-    Create train/val/test generators.
+    Trả về bytes JPEG của các ảnh trong `rows` (cùng thứ tự).
 
-    Supported formats:
-    1) Directory format: processed/train|val|test/<class>/*
-    2) Numpy format: X_train.npy, y_train.npy, ...
+    Lần đầu: đọc từng file (16 luồng) rồi gom vào 1 file packed_<split>.bin.
+    Các lần sau: đọc tuần tự 1 file lớn - nhanh trên ổ HDD, và huấn luyện lấy
+    ảnh từ RAM thay vì đọc ngẫu nhiên hàng trăm nghìn file nhỏ.
     """
     processed_dir = Path(processed_dir)
+    bin_path = processed_dir / f"packed_{split}.bin"
+    idx_path = processed_dir / f"packed_{split}.json"
+    wanted = [r["path"] for r in rows]
 
-    aug_kwargs = dict(
-        rotation_range=20,
-        zoom_range=0.15,
-        width_shift_range=0.2,
-        height_shift_range=0.2,
-        shear_range=0.15,
-        horizontal_flip=True,
-        brightness_range=[0.8, 1.2],
-        fill_mode="nearest",
+    if bin_path.exists() and idx_path.exists():
+        index = json.loads(idx_path.read_text(encoding="utf-8"))
+        if index["paths"] == wanted:
+            blob = bin_path.read_bytes()
+            offs = index["offsets"]
+            return [blob[offs[i]:offs[i + 1]] for i in range(len(wanted))]
+        print(f"  packed_{split} không khớp manifest -> đóng gói lại")
+
+    print(f"  Đóng gói {len(rows)} ảnh {split} vào {bin_path.name} ...", flush=True)
+    with ThreadPoolExecutor(16) as pool:
+        datas = list(pool.map(lambda r: Path(r["abs_path"]).read_bytes(), rows))
+    offsets = [0]
+    for d in datas:
+        offsets.append(offsets[-1] + len(d))
+    bin_path.write_bytes(b"".join(datas))
+    idx_path.write_text(json.dumps({"paths": wanted, "offsets": offsets}), encoding="utf-8")
+    return datas
+
+
+def _decode(data):
+    image = tf.io.decode_jpeg(data, channels=3)
+    image = tf.image.resize(image, CFG.IMAGE_SIZE)
+    return tf.cast(image, tf.float32) / 255.0
+
+
+def augment(image):
+    """Augmentation cho 1 ảnh float [0,1], kích thước CFG.IMAGE_SIZE."""
+    h, w = CFG.IMAGE_SIZE
+    image = tf.image.random_flip_left_right(image)
+
+    # Dịch/zoom nhẹ: cắt ngẫu nhiên 80-100% cạnh rồi resize lại (mô phỏng box SSD lệch).
+    scale = tf.random.uniform([], 0.8, 1.0)
+    ch = tf.cast(tf.cast(h, tf.float32) * scale, tf.int32)
+    cw = tf.cast(tf.cast(w, tf.float32) * scale, tf.int32)
+    image = tf.image.random_crop(image, tf.stack([ch, cw, 3]))
+    image = tf.image.resize(image, (h, w))
+
+    # Ánh sáng / màu.
+    image = tf.image.random_brightness(image, 0.2)
+    image = tf.image.random_contrast(image, 0.7, 1.3)
+    image = tf.image.random_saturation(image, 0.6, 1.4)
+    # Đổi màu mạnh (khẩu trang MaskedFace-Net toàn màu xanh y tế -> tránh học "xanh = khẩu trang").
+    image = tf.cond(
+        tf.random.uniform([]) < 0.3,
+        lambda: tf.image.random_hue(image, 0.5),
+        lambda: image,
     )
+    image = tf.cond(
+        tf.random.uniform([]) < 0.1,
+        lambda: tf.image.grayscale_to_rgb(tf.image.rgb_to_grayscale(image)),
+        lambda: image,
+    )
+    image = tf.clip_by_value(image, 0.0, 1.0)
 
-    # Directory image data requires rescale; npy data is already normalized.
-    train_aug_dir = ImageDataGenerator(rescale=1.0 / 255.0, **aug_kwargs)
-    eval_aug_dir = ImageDataGenerator(rescale=1.0 / 255.0)
-    train_aug_npy = ImageDataGenerator(**aug_kwargs)
-    eval_aug_npy = ImageDataGenerator()
+    # Độ phân giải thấp (mặt nhỏ / ở xa webcam).
+    def _low_res(img):
+        side = tf.random.uniform([], 24, 80, dtype=tf.int32)
+        img = tf.image.resize(img, tf.stack([side, side]))
+        return tf.image.resize(img, (h, w))
 
-    dir_splits = [processed_dir / s for s in ("train", "val", "test")]
-    npy_files = [
-        processed_dir / f"{prefix}_{split}.npy"
-        for split in ("train", "val", "test")
-        for prefix in ("X", "y")
-    ]
+    image = tf.cond(tf.random.uniform([]) < 0.3, lambda: _low_res(image), lambda: image)
 
-    if all(p.exists() for p in dir_splits):
-        train_gen = train_aug_dir.flow_from_directory(
-            str(processed_dir / "train"),
-            target_size=CFG.IMAGE_SIZE,
-            batch_size=CFG.BATCH_SIZE,
-            class_mode="categorical",
-            classes=CFG.CLASSES,
-            shuffle=True,
-            seed=CFG.RANDOM_SEED,
-        )
-        val_gen = eval_aug_dir.flow_from_directory(
-            str(processed_dir / "val"),
-            target_size=CFG.IMAGE_SIZE,
-            batch_size=CFG.BATCH_SIZE,
-            class_mode="categorical",
-            classes=CFG.CLASSES,
-            shuffle=False,
-            seed=CFG.RANDOM_SEED,
-        )
-        test_gen = eval_aug_dir.flow_from_directory(
-            str(processed_dir / "test"),
-            target_size=CFG.IMAGE_SIZE,
-            batch_size=CFG.BATCH_SIZE,
-            class_mode="categorical",
-            classes=CFG.CLASSES,
-            shuffle=False,
-            seed=CFG.RANDOM_SEED,
-        )
-    elif all(p.exists() for p in npy_files):
-        X_train, y_train = _load_npy_split(processed_dir, "train")
-        X_val, y_val = _load_npy_split(processed_dir, "val")
-        X_test, y_test = _load_npy_split(processed_dir, "test")
+    # Nén JPEG (chất lượng webcam).
+    image = tf.cond(
+        tf.random.uniform([]) < 0.3,
+        lambda: tf.image.random_jpeg_quality(image, 30, 90),
+        lambda: image,
+    )
+    image = tf.reshape(image, (h, w, 3))
+    return tf.clip_by_value(image, 0.0, 1.0)
 
-        train_gen = _flow_from_numpy(train_aug_npy, X_train, y_train, True)
-        val_gen = _flow_from_numpy(eval_aug_npy, X_val, y_val, False)
-        test_gen = _flow_from_numpy(eval_aug_npy, X_test, y_test, False)
-    else:
-        raise FileNotFoundError(
-            "No valid processed data found. Expected either:\n"
-            "- directory format train/val/test/<class>\n"
-            "- numpy format X_*.npy and y_*.npy"
-        )
 
-    for split_name, gen in (("train", train_gen), ("val", val_gen), ("test", test_gen)):
-        samples = int(getattr(gen, "samples", getattr(gen, "n", 0)))
-        if samples <= 0:
-            raise ValueError(
-                f"Split '{split_name}' has 0 samples. Check data in {processed_dir}"
+def _train_dataset(rows: list[dict], datas: list[bytes]) -> tf.data.Dataset:
+    groups: dict[tuple[str, str], list[bytes]] = defaultdict(list)
+    for r, d in zip(rows, datas):
+        groups[(r["class"], r["source"])].append(d)
+
+    datasets, weights = [], []
+    n_classes = len(CFG.CLASSES)
+    for cls in CFG.CLASSES:
+        shares = SOURCE_SHARE[cls]
+        present = {s: v for s, v in shares.items() if groups.get((cls, s))}
+        total = sum(present.values())
+        label = tf.one_hot(CFG.CLASSES.index(cls), n_classes)
+        for source, share in present.items():
+            items = groups[(cls, source)]
+            ds = (
+                tf.data.Dataset.from_tensor_slices(items)
+                .shuffle(len(items), seed=CFG.RANDOM_SEED, reshuffle_each_iteration=True)
+                .repeat()
+                .map(lambda d, lb=label: (_decode(d), lb),
+                     num_parallel_calls=tf.data.AUTOTUNE)
             )
+            datasets.append(ds)
+            weights.append((1.0 / n_classes) * share / total)
 
-    return train_gen, val_gen, test_gen
-
-
-def load_and_preprocess_data():
-    raw_dir = config.DATA_RAW
-    classes = config.CFG.CLASSES
-    img_width, img_height = config.CFG.IMAGE_SIZE
-    face_net = load_face_detector()
-
-    data = []
-    labels = []
-    total_images = 0
-    total_face_crops = 0
-    total_skipped = 0
-
-    print("=" * 50)
-    print(" START DATA PREPARATION")
-    print("=" * 50)
-
-    for cls_name in classes:
-        folder_path = raw_dir / cls_name
-
-        if not folder_path.exists():
-            print(f"ERROR: Missing folder {folder_path}")
-            print("Please put dataset into data/raw/<class_name>/")
-            sys.exit(1)
-
-        label = classes.index(cls_name)
-        img_list = sorted(os.listdir(folder_path))
-        folder_face_crops = 0
-
-        print(f"Reading folder '{cls_name}' ({len(img_list)} images)...")
-
-        for img_name in img_list:
-            total_images += 1
-            img_path = folder_path / img_name
-            try:
-                img_array = cv2.imread(str(img_path))
-                if img_array is None:
-                    total_skipped += 1
-                    continue
-
-                faces = detect_faces(
-                    img_array,
-                    face_net,
-                    confidence_threshold=CFG.DATA_FACE_CONFIDENCE,
-                )
-
-                added_from_image = 0
-                for face_box in faces:
-                    face = crop_face(
-                        img_array,
-                        face_box,
-                        padding_ratio=CFG.FACE_PADDING_RATIO,
-                    )
-                    if face is None or face.size == 0:
-                        continue
-
-                    face = cv2.cvtColor(face, cv2.COLOR_BGR2RGB)
-                    resized_array = cv2.resize(face, (img_width, img_height))
-                    data.append(resized_array)
-                    labels.append(label)
-                    added_from_image += 1
-
-                if added_from_image == 0:
-                    total_skipped += 1
-                    continue
-
-                folder_face_crops += added_from_image
-                total_face_crops += added_from_image
-            except Exception:
-                # Skip invalid files.
-                total_skipped += 1
-                pass
-
-        print(f"  -> Saved {folder_face_crops} face crops")
-
-    print(f"\nProcessed images : {total_images}")
-    print(f"Saved face crops : {total_face_crops}")
-    print(f"Skipped images   : {total_skipped}")
-
-    print("\nNormalizing pixel values...")
-    data = np.array(data, dtype=np.float32) / 255.0
-    labels = np.array(labels, dtype=np.int32)
-
-    return data, labels
+    ds = tf.data.Dataset.sample_from_datasets(datasets, weights=weights, seed=CFG.RANDOM_SEED)
+    ds = ds.map(lambda x, y: (augment(x), y), num_parallel_calls=tf.data.AUTOTUNE)
+    return ds.batch(CFG.BATCH_SIZE, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
 
 
-def collect_image_entries():
-    entries = []
-    labels = []
-
-    for class_name in CFG.CLASSES:
-        class_dir = config.DATA_RAW / class_name
-        if not class_dir.exists():
-            raise FileNotFoundError(f"Missing folder {class_dir}")
-
-        label = CFG.CLASSES.index(class_name)
-        for path in sorted(class_dir.iterdir()):
-            if not path.is_file():
-                continue
-            entries.append((path, class_name))
-            labels.append(label)
-
-    return entries, np.asarray(labels, dtype=np.int32)
+def class_balanced_weights(labels: np.ndarray) -> np.ndarray:
+    counts = np.bincount(labels, minlength=len(CFG.CLASSES)).astype(np.float64)
+    per_class = len(labels) / (len(CFG.CLASSES) * np.maximum(counts, 1))
+    return per_class[labels].astype(np.float32)
 
 
-def _reset_processed_dir(proc_dir: Path) -> None:
-    proc_dir = proc_dir.resolve()
-    expected = Path(config.DATA_PROC).resolve()
-    if proc_dir != expected:
-        raise ValueError(f"Refusing to clear unexpected directory: {proc_dir}")
-
-    for split_name in ("train", "val", "test"):
-        split_dir = proc_dir / split_name
-        if split_dir.exists():
-            shutil.rmtree(split_dir)
-
-    for pattern in ("X_*.npy", "y_*.npy"):
-        for file_path in proc_dir.glob(pattern):
-            file_path.unlink()
+def _eval_dataset(rows: list[dict], datas: list[bytes]) -> tf.data.Dataset:
+    labels = np.array([r["label"] for r in rows], dtype=np.int32)
+    weights = class_balanced_weights(labels)
+    onehot = np.eye(len(CFG.CLASSES), dtype=np.float32)[labels]
+    ds = tf.data.Dataset.from_tensor_slices((datas, onehot, weights))
+    ds = ds.map(lambda d, y, w: (_decode(d), y, w), num_parallel_calls=tf.data.AUTOTUNE)
+    return ds.batch(CFG.BATCH_SIZE * 2).prefetch(tf.data.AUTOTUNE)
 
 
-def _save_face_crop(src_path: Path, dst_path: Path, face_net) -> bool:
-    image = cv2.imread(str(src_path))
-    if image is None:
-        return False
+def create_datasets(processed_dir: Path = DATA_PROC):
+    """Trả về (train_ds, val_ds, test_ds, info) với info chứa các dòng manifest theo split."""
+    rows = read_manifest(processed_dir)
+    by_split = {s: [r for r in rows if r["split"] == s] for s in ("train", "val", "test")}
+    for split, items in by_split.items():
+        if not items:
+            raise ValueError(f"Split '{split}' rỗng trong {processed_dir}")
 
-    faces = detect_faces(
-        image,
-        face_net,
-        confidence_threshold=CFG.DATA_FACE_CONFIDENCE,
+    print("\nDỮ LIỆU (ảnh đã cắt mặt thành công)")
+    print("-" * 50)
+    for split, items in by_split.items():
+        counts = Counter(r["class"] for r in items)
+        detail = ", ".join(f"{c}={counts[c]}" for c in CFG.CLASSES)
+        print(f"  {split:5s}: {len(items):6d}  ({detail})")
+
+    datas = {}
+    for s, items in list(by_split.items()):
+        raw = load_packed_bytes(items, s, processed_dir)
+        # Bỏ file JPEG ghi dở (thiếu marker kết thúc FFD9) để tf.data không lỗi giữa chừng.
+        keep = [i for i, d in enumerate(raw) if d.rstrip(b"\x00").endswith(b"\xff\xd9")]
+        if len(keep) != len(raw):
+            print(f"  {s}: bỏ {len(raw) - len(keep)} ảnh hỏng")
+        by_split[s] = [items[i] for i in keep]
+        datas[s] = [raw[i] for i in keep]
+    return (
+        _train_dataset(by_split["train"], datas["train"]),
+        _eval_dataset(by_split["val"], datas["val"]),
+        _eval_dataset(by_split["test"], datas["test"]),
+        by_split,
     )
-    if not faces:
-        return False
-
-    face_box = max(faces, key=lambda face: (face[2] - face[0]) * (face[3] - face[1]))
-    face = crop_face(
-        image,
-        face_box,
-        padding_ratio=CFG.FACE_PADDING_RATIO,
-    )
-    if face is None or face.size == 0:
-        return False
-
-    face = cv2.resize(face, CFG.IMAGE_SIZE)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    return bool(cv2.imwrite(str(dst_path), face))
-
-
-def _save_split(split_name: str, entries: list[tuple[Path, str]], face_net) -> tuple[int, int]:
-    saved = 0
-    skipped = 0
-
-    for src_path, class_name in entries:
-        dst_path = config.DATA_PROC / split_name / class_name / src_path.name
-        if not _save_face_crop(src_path, dst_path, face_net):
-            skipped += 1
-            continue
-        saved += 1
-
-    print(f"{split_name.title()} saved : {saved}")
-    print(f"{split_name.title()} skipped: {skipped}")
-    return saved, skipped
-
-
-def split_and_save_data(entries, labels):
-    proc_dir = config.DATA_PROC
-    cfg = config.CFG
-
-    print("\nSplitting dataset by config...")
-    val_test_ratio = cfg.VAL_RATIO + cfg.TEST_RATIO
-
-    train_entries, temp_entries, y_train, y_temp = train_test_split(
-        entries,
-        labels,
-        test_size=val_test_ratio,
-        random_state=cfg.RANDOM_SEED,
-        stratify=labels,
-    )
-
-    test_ratio_relative = cfg.TEST_RATIO / val_test_ratio
-    val_entries, test_entries, y_val, y_test = train_test_split(
-        temp_entries,
-        y_temp,
-        test_size=test_ratio_relative,
-        random_state=cfg.RANDOM_SEED,
-        stratify=y_temp,
-    )
-
-    print(f"Train samples: {len(train_entries)}")
-    print(f"Val samples  : {len(val_entries)}")
-    print(f"Test samples : {len(test_entries)}")
-
-    print("\nSaving processed face crops to directory format...")
-    _reset_processed_dir(proc_dir)
-    face_net = load_face_detector()
-    _save_split("train", train_entries, face_net)
-    _save_split("val", val_entries, face_net)
-    _save_split("test", test_entries, face_net)
-
-    print(f"\nDone. Processed data saved in: {proc_dir}")
 
 
 if __name__ == "__main__":
-    entries, labels = collect_image_entries()
-    split_and_save_data(entries, labels)
+    train_ds, val_ds, test_ds, info = create_datasets()
+    x, y = next(iter(train_ds))
+    print("Batch:", x.shape, y.shape, float(tf.reduce_min(x)), float(tf.reduce_max(x)))
+    print("Phân bố lớp trong 1 batch:", np.bincount(np.argmax(y, 1), minlength=3))

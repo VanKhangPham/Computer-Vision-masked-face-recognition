@@ -17,7 +17,10 @@ for _stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
 # 
 ROOT_DIR      = Path(__file__).parent          # Thư mục gốc dự án
 DATA_RAW      = ROOT_DIR / "data" / "raw"
-DATA_PROC     = ROOT_DIR / "data" / "processed"
+DATA_PROC     = ROOT_DIR / "data" / "processed_3class"   # Ảnh mặt đã cắt (3 lớp)
+DATASETS_DIR  = ROOT_DIR.parent                     # Thư mục chứa CMFD, CMFD1, IMFD, IMFD1
+MFN_CORRECT_DIRS   = [DATASETS_DIR / "CMFD", DATASETS_DIR / "CMFD1"]  # Đeo đúng
+MFN_INCORRECT_DIRS = [DATASETS_DIR / "IMFD", DATASETS_DIR / "IMFD1"]  # Đeo sai
 MODELS_DIR    = ROOT_DIR / "models"
 RESULTS_DIR   = ROOT_DIR / "results"
 PLOTS_DIR     = RESULTS_DIR / "plots"
@@ -36,8 +39,9 @@ for _d in [DATA_RAW, DATA_PROC, MODELS_DIR, PLOTS_DIR, LOGS_DIR, SCREENSHOTS]:
 @dataclass
 class Config:
     #  Dữ liệu 
-    CLASSES: List[str]       = field(default_factory=lambda: ["with_mask", "without_mask"])
-    IMAGE_SIZE: Tuple        = (224, 224)
+    CLASSES: List[str]       = field(default_factory=lambda: [
+        "correct_mask", "incorrect_mask", "without_mask"])
+    IMAGE_SIZE: Tuple        = (128, 128)           # 128 đủ thấy mũi/miệng/cằm, nhanh ~3x so với 224 trên CPU
     BATCH_SIZE: int          = 32
     TRAIN_RATIO: float       = 0.80
     VAL_RATIO: float         = 0.10
@@ -47,17 +51,17 @@ class Config:
     #  Model 
     BACKBONE: str            = "MobileNetV2"     
     PRETRAINED_WEIGHTS: str  = "imagenet"
-    DROPOUT_1: float         = 0.5
-    DROPOUT_2: float         = 0.3
-    DENSE_UNITS: int         = 128
+    DROPOUT: float           = 0.3
+    LABEL_SMOOTHING: float   = 0.05
 
     # Training 
-    INIT_LR: float           = 1e-4              # Learning rate giai đoạn 1
-    FINE_TUNE_LR: float      = 1e-5              # Learning rate fine-tune
-    EPOCHS_PHASE1: int       = 20
-    EPOCHS_PHASE2: int       = 10
-    FINE_TUNE_AT: int        = 100               # Unfreeze từ layer này trở đi
-    EARLY_STOP_PATIENCE: int = 5
+    INIT_LR: float           = 1e-3              # Learning rate giai đoạn 1
+    FINE_TUNE_LR: float      = 5e-5              # Learning rate fine-tune
+    EPOCHS_PHASE1: int       = 5
+    EPOCHS_PHASE2: int       = 25
+    STEPS_PER_EPOCH: int     = 600               # Mỗi epoch lấy mẫu cân bằng 3 lớp từ toàn bộ dữ liệu
+    FINE_TUNE_AT: int        = 80                # Unfreeze từ layer này trở đi
+    EARLY_STOP_PATIENCE: int = 6
 
     #  Inference (App) 
     FACE_CONFIDENCE: float   = 0.5               # Ngưỡng phát hiện khuôn mặt

@@ -7,13 +7,16 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from tensorflow.keras.preprocessing.image import img_to_array
 
 from config import CFG, MODELS_DIR
 
 
-MASK_CLASS_NAME = "with_mask"
-NO_MASK_CLASS_NAME = "without_mask"
+# Nhãn hiển thị trên khung hình (cv2.putText không vẽ được dấu tiếng Việt).
+STATUS_LABELS = {
+    "correct_mask": "Mask OK",
+    "incorrect_mask": "Mask Wrong",
+    "without_mask": "No Mask",
+}
 
 
 def configure_output_encoding() -> None:
@@ -120,26 +123,19 @@ def crop_face(frame: np.ndarray, face_box: tuple, padding_ratio: float | None = 
 
 def prepare_classifier_input(image_rgb: np.ndarray) -> np.ndarray:
     image = cv2.resize(image_rgb, CFG.IMAGE_SIZE)
-    return img_to_array(image).astype("float32") / 255.0
+    return np.asarray(image, dtype=np.float32) / 255.0
 
 
-def _class_indices() -> tuple[int, int]:
-    mapping = {name: idx for idx, name in enumerate(CFG.CLASSES)}
-    if MASK_CLASS_NAME not in mapping or NO_MASK_CLASS_NAME not in mapping:
-        raise ValueError(
-            f"CFG.CLASSES must contain '{MASK_CLASS_NAME}' and '{NO_MASK_CLASS_NAME}'."
-        )
-    return mapping[MASK_CLASS_NAME], mapping[NO_MASK_CLASS_NAME]
-
-
-def decode_prediction(probs: np.ndarray) -> tuple[str, float, bool]:
+def decode_prediction(probs: np.ndarray) -> tuple[str, float, str]:
+    """Trả về (nhãn hiển thị, độ tin cậy, tên lớp trong CFG.CLASSES)."""
     probs = np.asarray(probs, dtype=np.float32).reshape(-1)
-    mask_idx, _ = _class_indices()
+    if probs.shape[0] != len(CFG.CLASSES):
+        raise ValueError(
+            f"Model trả về {probs.shape[0]} lớp nhưng CFG.CLASSES có {len(CFG.CLASSES)} lớp."
+        )
     pred_idx = int(np.argmax(probs))
-    is_mask = pred_idx == mask_idx
-    confidence = float(probs[pred_idx])
-    label = "Mask" if is_mask else "No Mask"
-    return label, confidence, is_mask
+    status = CFG.CLASSES[pred_idx]
+    return STATUS_LABELS.get(status, status), float(probs[pred_idx]), status
 
 
 @dataclass

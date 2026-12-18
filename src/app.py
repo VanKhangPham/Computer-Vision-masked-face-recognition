@@ -1,13 +1,20 @@
 ﻿
+import os
 import sys
 import time
 import argparse
+
+# Phải đặt TRƯỚC khi import tensorflow. Với TF 2.22 trên CPU này, oneDNN làm suy luận
+# batch = 1 (1 khuôn mặt/frame) chậm ~100 lần (~1100 ms thay vì ~11 ms).
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
 import cv2
 import numpy as np
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
+import tensorflow as tf
 from tensorflow.keras.models import load_model as keras_load
 
 # Import cấu hình trung tâm
@@ -32,6 +39,13 @@ RED    = (50,  50, 220)
 WHITE  = (255, 255, 255)
 BLACK  = (0,   0,   0)
 YELLOW = (0,  200, 200)
+ORANGE = (0,  140, 255)
+
+STATUS_COLORS = {
+    "correct_mask": GREEN,
+    "incorrect_mask": ORANGE,
+    "without_mask": RED,
+}
 
 FONT       = cv2.FONT_HERSHEY_SIMPLEX
 FONT_SCALE = 0.55
@@ -45,21 +59,38 @@ def load_mask_model():
         print(f"\n   Không tìm thấy model: {path}")
         print("  →Hãy chạy train_model.py trước!\n")
         sys.exit(1)
-    model = keras_load(path)
+    model = FastMaskModel(keras_load(path))
     print(f"  Mask model sẵn sàng: {Path(path).name}")
     return model
+
+
+class FastMaskModel:
+    """
+    Bọc model Keras bằng tf.function cố định chữ ký.
+    model.predict() của Keras tốn hàng chục ms mỗi lần gọi (tạo dataset, callback...),
+    gọi trực tiếp qua tf.function nhanh hơn nhiều khi chạy realtime trên CPU.
+    """
+
+    def __init__(self, keras_model):
+        self.keras_model = keras_model
+        spec = tf.TensorSpec([None, *CFG.IMAGE_SIZE, 3], tf.float32)
+        self._infer = tf.function(lambda x: keras_model(x, training=False), input_signature=[spec])
+        self.predict(np.zeros((1, *CFG.IMAGE_SIZE, 3), dtype=np.float32))  # warm-up
+
+    def predict(self, x, verbose=0):
+        return self._infer(tf.convert_to_tensor(x, dtype=tf.float32)).numpy()
 
 
 #  BƯỚC 3 – PHÂN LOẠI MASK
 @dataclass
 class Prediction:
-    label     : str    # "Mask" hoặc "No Mask"
+    label     : str    # "Mask OK" / "Mask Wrong" / "No Mask"
     confidence: float
-    is_mask   : bool
+    status    : str    # correct_mask / incorrect_mask / without_mask
 
     @property
     def color(self):
-        return GREEN if self.is_mask else RED
+        return STATUS_COLORS.get(self.status, YELLOW)
 
     @property
     def text(self):
@@ -95,11 +126,11 @@ def predict_masks(
 
     results = []
     for p in probs:
-        label, confidence, is_mask = decode_prediction(p)
+        label, confidence, status = decode_prediction(p)
         results.append(Prediction(
             label=label,
             confidence=confidence,
-            is_mask=is_mask,
+            status=status,
         ))
     return results
 
@@ -129,7 +160,7 @@ def analyze_image_frame(frame: np.ndarray, face_net, mask_model) -> dict[str, An
                 "index": i,
                 "label": pred.label,
                 "confidence": pred.confidence,
-                "is_mask": pred.is_mask,
+                "status": pred.status,
                 "face_confidence": float(fc),
                 "box": (x1, y1, x2, y2),
             }
@@ -179,19 +210,19 @@ def draw_results(frame: np.ndarray, faces: list,
 def draw_hud(frame: np.ndarray, preds: list[Prediction],
              fps: float) -> np.ndarray:
     """HUD ở góc trên trái: FPS, số khuôn mặt, thống kê."""
-    mask_n    = sum(1 for p in preds if p.is_mask)
-    no_mask_n = len(preds) - mask_n
+    counts = {status: sum(1 for p in preds if p.status == status) for status in STATUS_COLORS}
 
     # Nền bán trong suốt
     overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (210, 100), BLACK, cv2.FILLED)
+    cv2.rectangle(overlay, (0, 0), (210, 122), BLACK, cv2.FILLED)
     cv2.addWeighted(overlay, 0.4, frame, 0.6, 0, frame)
 
     lines = [
-        (f"FPS: {fps:5.1f}",                (200, 200, 200)),
-        (f"Mat: {len(preds)}",              (200, 200, 200)),
-        (f"Mask: {mask_n}",                 GREEN),
-        (f"No Mask: {no_mask_n}",           RED),
+        (f"FPS: {fps:5.1f}",                          (200, 200, 200)),
+        (f"Mat: {len(preds)}",                        (200, 200, 200)),
+        (f"Mask OK: {counts['correct_mask']}",        GREEN),
+        (f"Mask Wrong: {counts['incorrect_mask']}",   ORANGE),
+        (f"No Mask: {counts['without_mask']}",        RED),
     ]
     for i, (text, color) in enumerate(lines):
         cv2.putText(frame, text, (8, 22 + i * 22),
@@ -323,8 +354,7 @@ def run_batch(folder: str, face_net, mask_model) -> None:
     print("  ─" * 25)
 
     all_results  = []
-    total_mask   = 0
-    total_nomask = 0
+    totals = {label: 0 for label in ("Mask OK", "Mask Wrong", "No Mask")}
 
     for i, img_path in enumerate(images, 1):
         print(f"  [{i:3d}/{len(images)}]", end=" ")
@@ -333,17 +363,17 @@ def run_batch(folder: str, face_net, mask_model) -> None:
         if r:
             all_results.append(r)
             for label, _ in r.get("predictions", []):
-                if label == "Mask": total_mask   += 1
-                else:               total_nomask += 1
+                totals[label] = totals.get(label, 0) + 1
 
     # Tổng kết
     avg_ms = np.mean([r["elapsed_ms"] for r in all_results]) if all_results else 0
     print("\n" + "═" * 45)
     print(f"  Hoàn tất batch processing")
     print(f"  Số ảnh đã xử lý   : {len(all_results)}")
-    print(f"  Tổng khuôn mặt    : {total_mask + total_nomask}")
-    print(f"  Đeo khẩu trang  : {total_mask}")
-    print(f"  Không đeo        : {total_nomask}")
+    print(f"  Tổng khuôn mặt    : {sum(totals.values())}")
+    print(f"  Đeo đúng          : {totals['Mask OK']}")
+    print(f"  Đeo sai           : {totals['Mask Wrong']}")
+    print(f"  Không đeo         : {totals['No Mask']}")
     print(f"  Thời gian TB/ảnh  : {avg_ms:.0f} ms")
     print("═" * 45)
 

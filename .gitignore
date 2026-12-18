@@ -12,11 +12,12 @@ __pycache__/
 # ── Dữ liệu (không commit lên Git – dung lượng lớn) 
 data/raw/
 data/processed/
+data/processed_3class/
 data/review/
 
-# ── Model (lưu trên Drive hoặc LFS) 
-models/*.keras
-models/*.h5
+# ── Model (lưu trên Drive hoặc LFS)
+models/**/*.keras
+models/**/*.h5
 models/*.caffemodel
 models/*.prototxt
 
